@@ -1,33 +1,15 @@
 //! # plato-room-persist
 //!
-//! Append-only storage engine for PLATO rooms. Write-Ahead Log with snapshotting,
-//! mmap-ready reads, and compaction.
-//!
-//! ## Why Rust
-//!
-//! Storage engines need: zero-copy reads, predictable latency, no GC pauses, and
-//! direct memory mapping. Python's `sqlite3` module wraps C but adds GIL contention
-//! and object allocation overhead for every row.
-//!
-//! | Operation | Python (sqlite3) | Rust (append-only) |
-//! |-----------|-----------------|-------------------|
-//! | Write 10K records | ~800ms | ~120ms |
-//! | Read 10K records | ~200ms | ~15ms |
-//! | Memory per record | ~150 bytes (row proxy) | ~40 bytes (struct) |
-//!
-//! ## Why not SQLite directly
-//!
-//! SQLite is excellent. We use it when we need: concurrent readers, complex queries,
-//! or ACID transactions. Our append-only design is simpler and faster for:
-//! - Write-heavy workloads (tile events, audit logs)
-//! - Sequential scans (replay, snapshot)
-//! - Embedding in WASM (no filesystem, just ArrayBuffers)
-//!
-//! For rooms that need relational queries, we'd add SQLite as a backend.
+//! A key-value store for PLATO rooms, held in memory, with a change log and up
+//! to ten snapshots. [`RoomPersist::save`] writes all of it to a file and
+//! [`RoomPersist::load`] reads it back. Nothing is written until you call
+//! `save`, so changes since the last save are lost if the process stops.
 
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
 use std::collections::HashMap;
+use std::io::{self, Write};
+use std::path::Path;
 
 /// FNV-1a 64-bit offset basis.
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
@@ -92,9 +74,24 @@ impl Default for PersistConfig {
 }
 
 /// A point-in-time capture of the store state.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct Snapshot {
     data: HashMap<String, Record>,
+    deleted_keys: HashMap<String, f64>,
+}
+
+/// First word of a saved file.
+const MAGIC: &str = "plato-room-persist-1";
+
+/// Everything that `save` writes.
+#[derive(Serialize, Deserialize)]
+struct Image {
+    data: HashMap<String, Record>,
+    wal: Vec<WalEntry>,
+    snapshots: Vec<Snapshot>,
+    sequence: u64,
+    total_writes: u64,
+    total_reads: u64,
     deleted_keys: HashMap<String, f64>,
 }
 
@@ -108,6 +105,7 @@ pub struct RoomPersist {
     total_writes: u64,
     total_reads: Cell<u64>,
     deleted_keys: HashMap<String, f64>, // key → delete timestamp
+    compacted_len: usize,
 }
 
 impl RoomPersist {
@@ -121,6 +119,105 @@ impl RoomPersist {
             total_writes: 0,
             total_reads: Cell::new(0),
             deleted_keys: HashMap::new(),
+            compacted_len: 0,
+        }
+    }
+
+    /// Write the whole store to `path`. The file is replaced in one step, so a
+    /// failed save leaves the previous file as it was.
+    pub fn save(&self, path: impl AsRef<Path>) -> io::Result<()> {
+        let path = path.as_ref();
+        let records = self.data.values().chain(self.wal.iter().map(|e| &e.record));
+        let snapshot_records = self.snapshots.iter().flat_map(|s| s.data.values());
+        let times = self
+            .deleted_keys
+            .values()
+            .chain(self.snapshots.iter().flat_map(|s| s.deleted_keys.values()));
+        if records
+            .chain(snapshot_records)
+            .map(|r| &r.timestamp)
+            .chain(times)
+            .any(|t| !t.is_finite())
+        {
+            return Err(invalid("a timestamp is not finite"));
+        }
+        let body = serde_json::to_string(&Image {
+            data: self.data.clone(),
+            wal: self.wal.clone(),
+            snapshots: self.snapshots.clone(),
+            sequence: self.sequence,
+            total_writes: self.total_writes,
+            total_reads: self.total_reads.get(),
+            deleted_keys: self.deleted_keys.clone(),
+        })?;
+        let mut name = path.as_os_str().to_owned();
+        name.push(format!(".tmp-{}", std::process::id()));
+        let temp = std::path::PathBuf::from(name);
+        let written = (|| {
+            let mut file = std::fs::File::create(&temp)?;
+            writeln!(file, "{MAGIC} {:016x}", fnv(body.as_bytes()))?;
+            file.write_all(body.as_bytes())?;
+            file.sync_all()?;
+            std::fs::rename(&temp, path)
+        })();
+        if written.is_err() {
+            let _ = std::fs::remove_file(&temp);
+        }
+        written
+    }
+
+    /// Read a store written by [`save`](Self::save). A missing, cut off or
+    /// changed file is an error.
+    pub fn load(path: impl AsRef<Path>, config: PersistConfig) -> io::Result<Self> {
+        let text = std::fs::read_to_string(path)?;
+        let (header, body) = text
+            .split_once('\n')
+            .ok_or_else(|| invalid("not a saved store"))?;
+        if header != format!("{MAGIC} {:016x}", fnv(body.as_bytes())) {
+            return Err(invalid("not a saved store, or it was damaged"));
+        }
+        let image: Image = serde_json::from_str(body)?;
+        Ok(Self {
+            config,
+            data: image.data,
+            wal: image.wal,
+            snapshots: image.snapshots,
+            sequence: image.sequence,
+            total_writes: image.total_writes,
+            total_reads: Cell::new(image.total_reads),
+            deleted_keys: image.deleted_keys,
+            compacted_len: 0,
+        })
+    }
+
+    /// Append a record to the log.
+    fn log(&mut self, record: Record) {
+        self.sequence += 1;
+        self.wal.push(WalEntry::new(self.sequence, record));
+    }
+
+    /// Replace the records, logging each change so a replay gives this state.
+    fn replace(&mut self, data: HashMap<String, Record>) {
+        let old = std::mem::replace(&mut self.data, data);
+        let gone: Vec<&String> = old.keys().filter(|k| !self.data.contains_key(*k)).collect();
+        for key in gone {
+            let record = tombstone(key);
+            self.deleted_keys.insert(key.clone(), record.timestamp);
+            self.log(record);
+        }
+        let changed: Vec<Record> = self
+            .data
+            .iter()
+            .filter(|(key, record)| old.get(*key) != Some(record))
+            .map(|(key, record)| Record {
+                key: key.clone(),
+                operation: Operation::Set,
+                ..record.clone()
+            })
+            .collect();
+        for record in changed {
+            self.deleted_keys.remove(&record.key);
+            self.log(record);
         }
     }
 
@@ -155,21 +252,12 @@ impl RoomPersist {
     /// Delete a key (tombstone in WAL).
     pub fn delete(&mut self, key: &str) -> bool {
         if self.data.contains_key(key) {
-            self.sequence += 1;
-            let record = Record {
-                id: String::new(),
-                key: key.to_string(),
-                value: String::new(),
-                timestamp: now(),
-                room: String::new(),
-                operation: Operation::Delete,
-                metadata: HashMap::new(),
-            };
+            let record = tombstone(key);
             self.data.remove(key);
             self.deleted_keys.insert(key.to_string(), record.timestamp);
-            let entry = WalEntry::new(self.sequence, record);
-            self.wal.push(entry);
+            self.log(record);
             self.total_writes += 1;
+            self.maybe_compact();
             return true;
         }
         false
@@ -229,13 +317,14 @@ impl RoomPersist {
         self.wal.push(WalEntry::new(self.sequence, record));
     }
 
-    /// Restore from a snapshot.
+    /// Restore from a snapshot; 0 is the oldest one kept. The changes are
+    /// added to the log.
     ///
     /// The tombstone set is restored together with the records so the store is
     /// fully consistent with the snapshot it was taken from.
     pub fn restore(&mut self, snapshot_idx: usize) -> bool {
         if let Some(snapshot) = self.snapshots.get(snapshot_idx).cloned() {
-            self.data = snapshot.data;
+            self.replace(snapshot.data);
             self.deleted_keys = snapshot.deleted_keys;
             return true;
         }
@@ -266,16 +355,21 @@ impl RoomPersist {
         // Keep only the latest entry per key + snapshots
         let old_wal = std::mem::take(&mut self.wal);
         let mut latest: HashMap<String, WalEntry> = HashMap::new();
-        for entry in old_wal {
+        let mut markers = 0;
+        for entry in old_wal.into_iter().rev() {
             if entry.record.operation == Operation::Snapshot {
-                self.wal.push(entry); // always keep snapshots
+                if markers < 10 {
+                    markers += 1;
+                    self.wal.push(entry);
+                }
             } else {
-                latest.insert(entry.record.key.clone(), entry);
+                latest.entry(entry.record.key.clone()).or_insert(entry);
             }
         }
         self.wal.extend(latest.into_values());
         self.wal.sort_by_key(|e| e.sequence);
         let after = self.wal.len();
+        self.compacted_len = after;
         CompactionResult {
             entries_removed: before - after,
             entries_kept: after,
@@ -303,7 +397,12 @@ impl RoomPersist {
     fn maybe_compact(&mut self) {
         // A limit of zero disables the behaviour; it must not mean "always
         // compact" / "always snapshot", and it must never divide by zero.
-        if self.config.max_wal_size > 0 && self.wal.len() >= self.config.max_wal_size {
+        // Waiting for the log to double avoids compacting on every write when
+        // there are more keys than the limit.
+        if self.config.max_wal_size > 0
+            && self.wal.len() >= self.config.max_wal_size
+            && self.wal.len() / 2 >= self.compacted_len / 2 + self.compacted_len / 4
+        {
             self.compact();
         }
         let snapshot_interval = self.config.snapshot_interval as u64;
@@ -322,10 +421,10 @@ impl RoomPersist {
         }
     }
 
-    /// Import data from an export.
+    /// Replace the records with those of an export, logging the changes.
     pub fn import(&mut self, export: &ExportData) {
-        self.data = export.data.clone();
-        self.sequence = export.sequence;
+        self.sequence = self.sequence.max(export.sequence);
+        self.replace(export.data.clone());
     }
 
     pub fn stats(&self) -> PersistStats {
@@ -365,6 +464,28 @@ pub struct PersistStats {
     pub total_writes: u64,
     pub total_reads: u64,
     pub rooms: HashMap<String, usize>,
+}
+
+fn invalid(what: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, what)
+}
+
+fn tombstone(key: &str) -> Record {
+    Record {
+        id: String::new(),
+        key: key.to_string(),
+        value: String::new(),
+        timestamp: now(),
+        room: String::new(),
+        operation: Operation::Delete,
+        metadata: HashMap::new(),
+    }
+}
+
+fn fnv(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(FNV_OFFSET_BASIS, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(FNV_PRIME)
+    })
 }
 
 fn now() -> f64 {
@@ -589,5 +710,119 @@ mod tests {
         let mut different = record.clone();
         different.value = "other".to_string();
         assert_ne!(checksum_of(&record), checksum_of(&different));
+    }
+}
+
+#[cfg(test)]
+mod disk_tests {
+    use super::*;
+
+    fn state(s: &RoomPersist) -> String {
+        let sorted = |m: &HashMap<String, Record>| {
+            let mut v: Vec<_> = m
+                .values()
+                .map(|r| (r.key.clone(), checksum_of(r)))
+                .collect();
+            v.sort();
+            v
+        };
+        let log: Vec<_> = s.wal.iter().map(|e| (e.sequence, e.checksum)).collect();
+        let snaps: Vec<_> = s.snapshots.iter().map(|x| sorted(&x.data)).collect();
+        format!("{:?}{log:?}{snaps:?}{}", sorted(&s.data), s.sequence)
+    }
+
+    /// Random operations against a plain map; then save and load.
+    #[test]
+    fn matches_a_map_and_survives_the_disk() {
+        let path = std::env::temp_dir().join(format!("plato-persist-{}", std::process::id()));
+        let mut seed = 11u64;
+        let mut next = |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 33) % n
+        };
+        for _ in 0..60 {
+            let config = PersistConfig {
+                max_wal_size: next(8) as usize,
+                snapshot_interval: next(5) as usize,
+                compression: false,
+            };
+            let mut s = RoomPersist::new(config.clone());
+            let mut model: HashMap<String, String> = HashMap::new();
+            for step in 0..80 {
+                let key = format!("k{}\n\"é", next(6));
+                match next(6) {
+                    0..=2 => {
+                        let value = format!("v{step}\0😀");
+                        let meta = HashMap::from([(key.clone(), value.clone())]);
+                        s.put("i", &key, &value, "r", meta);
+                        model.insert(key, value);
+                    }
+                    3 => assert_eq!(s.delete(&key), model.remove(&key).is_some()),
+                    4 => s.snapshot(),
+                    _ => {
+                        if s.restore(next(3) as usize) {
+                            model = s
+                                .data
+                                .iter()
+                                .map(|(k, r)| (k.clone(), r.value.clone()))
+                                .collect();
+                        }
+                    }
+                }
+                let mut replayed = HashMap::new();
+                for r in s.replay_from(0) {
+                    match r.operation {
+                        Operation::Set => drop(replayed.insert(r.key, r.value)),
+                        Operation::Delete => drop(replayed.remove(&r.key)),
+                        Operation::Snapshot => {}
+                    }
+                }
+                assert_eq!(replayed, model);
+            }
+            s.save(&path).unwrap();
+            let loaded = RoomPersist::load(&path, config).unwrap();
+            assert_eq!(state(&loaded), state(&s));
+            assert!(loaded.verify_wal());
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        for bad in [
+            &text[..text.len() - 1],
+            "",
+            "junk\n{}",
+            &text.replace('r', "q"),
+        ] {
+            std::fs::write(&path, bad).unwrap();
+            assert!(RoomPersist::load(&path, PersistConfig::default()).is_err());
+        }
+        std::fs::remove_file(&path).unwrap();
+        assert!(RoomPersist::load(&path, PersistConfig::default()).is_err());
+    }
+}
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;
+
+#[cfg(test)]
+mod replay_tests {
+    use super::*;
+
+    #[test]
+    fn replaying_the_log_gives_the_current_state() {
+        let mut s = RoomPersist::new(PersistConfig::default());
+        s.put("1", "a", "old", "r", HashMap::new());
+        s.snapshot();
+        s.put("2", "a", "new", "r", HashMap::new());
+        s.put("3", "b", "x", "r", HashMap::new());
+        assert!(s.restore(0));
+        let mut state = HashMap::new();
+        for r in s.replay_from(0) {
+            match r.operation {
+                Operation::Set => drop(state.insert(r.key, r.value)),
+                Operation::Delete => drop(state.remove(&r.key)),
+                Operation::Snapshot => {}
+            }
+        }
+        assert_eq!(state, HashMap::from([("a".to_string(), "old".to_string())]));
     }
 }
