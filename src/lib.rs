@@ -192,7 +192,7 @@ impl RoomPersist {
 
     /// Append a record to the log.
     fn log(&mut self, record: Record) {
-        self.sequence += 1;
+        self.sequence = self.sequence.saturating_add(1);
         self.wal.push(WalEntry::new(self.sequence, record));
     }
 
@@ -230,7 +230,7 @@ impl RoomPersist {
         room: &str,
         metadata: HashMap<String, String>,
     ) -> u64 {
-        self.sequence += 1;
+        self.sequence = self.sequence.saturating_add(1);
         let record = Record {
             id: id.to_string(),
             key: key.to_string(),
@@ -242,11 +242,11 @@ impl RoomPersist {
         };
         self.data.insert(key.to_string(), record.clone());
         self.deleted_keys.remove(key);
-        let entry = WalEntry::new(self.sequence, record);
-        self.wal.push(entry);
+        let sequence = self.sequence;
+        self.wal.push(WalEntry::new(sequence, record));
         self.total_writes += 1;
         self.maybe_compact();
-        self.sequence
+        sequence
     }
 
     /// Delete a key (tombstone in WAL).
@@ -304,7 +304,7 @@ impl RoomPersist {
         if self.snapshots.len() > 10 {
             self.snapshots.remove(0);
         }
-        self.sequence += 1;
+        self.sequence = self.sequence.saturating_add(1);
         let record = Record {
             id: format!("snap-{}", self.sequence),
             key: String::new(),
@@ -824,5 +824,31 @@ mod replay_tests {
             }
         }
         assert_eq!(state, HashMap::from([("a".to_string(), "old".to_string())]));
+    }
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+
+    #[test]
+    fn put_returns_its_own_sequence_when_a_snapshot_follows() {
+        let mut store = RoomPersist::new(PersistConfig {
+            snapshot_interval: 1,
+            ..Default::default()
+        });
+        let seq = store.put("1", "k", "v", "r", Default::default());
+        assert!(store.replay_from(seq).iter().any(|r| r.key == "k"));
+    }
+
+    #[test]
+    fn a_huge_imported_sequence_does_not_panic() {
+        let mut store = RoomPersist::new(PersistConfig::default());
+        let mut export = store.export();
+        export.sequence = u64::MAX;
+        store.import(&export);
+        store.put("1", "k", "v", "r", Default::default());
+        store.delete("k");
+        store.snapshot();
     }
 }
